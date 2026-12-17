@@ -14,4 +14,4 @@ suu = "suu.__main__:main"
 [tool.setuptools]
 packages = ["suu"]
 [tool.setuptools.package-data]
-suu = ["golden.json","batch.sh"]
+suu = ["golden.json","pins.json","batch.sh"]
