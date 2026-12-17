@@ -1,0 +1,305 @@
+import itertools
+import copy
+import awkward as ak
+import numpy as np
+import pytest
+import uproot
+from suu.triggers import (
+    PATHS,
+    MU,
+    CROSS,
+    EE,
+    FLAGS,
+    primary,
+    bits,
+    channel_mask,
+    accepts,
+)
+from suu.selection import select_chunk
+from suu.overlap import group
+from suu.jobs import plan, initialize, local_run, receipts, pending
+from suu.core import inspect, process, read, save
+from suu.finalize import finish
+from suu.catalog import validate, choose
+
+
+def ds(pd):
+    return "/" + pd + "/Run2024C-MINIv6NANOv15-v1/NANOAOD"
+
+
+def example(q=1, r=-1, score=1.0, trigger=EE):
+    e = dict(
+        run=378985,
+        luminosityBlock=57,
+        event=10,
+        genWeight=-2.0,
+        source_entry=0,
+        Flag=dict.fromkeys(FLAGS, True),
+        HLT={k: k == trigger for k in PATHS},
+        PuppiMET=dict(pt=80.0, phi=0.2),
+        Muon=[
+            dict(
+                pt=10.0,
+                eta=0.0,
+                phi=1.0,
+                mass=0.1,
+                highPtId=2,
+                charge=1,
+                tunepRelPt=1.0,
+            )
+        ],
+        Electron=[],
+        FatJet=[],
+        PFCand=[],
+        FatJetPFCand=[],
+    )
+    for i, ch in enumerate((q, r)):
+        p = i * 3.0
+        e["Electron"].append(
+            dict(pt=150.0, eta=0.0, phi=p, mass=0.0005, charge=ch, mvaNoIso_WP90=True)
+        )
+        e["PFCand"].append(dict(eta=0.0, phi=p, pdgId=-11 * ch))
+        e["FatJetPFCand"].append(dict(jetIdx=i, pfCandIdx=i))
+        e["FatJet"].append(
+            dict(
+                pt=500.0,
+                eta=0.0,
+                phi=p,
+                mass=150.0,
+                neHEF=0.1,
+                neEmEF=0.1,
+                nConstituents=10,
+                chHEF=0.2,
+                chMultiplicity=3,
+                globalParT3_TopbWev=score,
+                globalParT3_TopbWmv=0.0,
+                globalParT3_QCD=abs(1 - score),
+                globalParT3_TopbWq=0.0,
+                globalParT3_TopbWqq=0.0,
+                globalParT3_TopbWtauhv=0.0,
+            )
+        )
+    return e
+
+
+def fixture(path, rows, data):
+    # Explicit counter branches are created by uproot for each jagged collection.
+    arrays = {
+        k: np.array([x[k] for x in rows], dtype=t)
+        for k, t in [("event", "u8"), ("run", "u4"), ("luminosityBlock", "u4")]
+    }
+    for k in ["Electron", "Muon", "FatJet", "PFCand", "FatJetPFCand"]:
+        arrays[k] = ak.Array([x[k] for x in rows])
+    for g in ["Flag", "HLT", "PuppiMET"]:
+        for k in rows[0][g]:
+            arrays[g + "_" + k] = np.array([x[g][k] for x in rows])
+    if not data:
+        arrays["genWeight"] = np.array([x["genWeight"] for x in rows])
+    arrays["extra"] = np.arange(len(rows), dtype=np.int32)
+    with uproot.recreate(path) as f:
+        f.mktree("Events", arrays)
+    with uproot.open(path) as f:
+        return dict(
+            uuid=str(f.file.uuid),
+            entries=len(rows),
+            bytes=path.stat().st_size,
+            lfn="/store/test/nano_skims_leptons_ge2/" + path.name,
+            task="synthetic",
+        )
+
+
+def catalog(file, data):
+    s = dict(
+        name="sample",
+        stage="ge2lep",
+        source=ds("EGamma0") if data else "/DY/test/NANOAODSIM",
+        family="EGamma0" if data else "DY",
+        processing="Run2024C-MINIv6NANOv15-v1" if data else "test",
+        type="data" if data else "background",
+        era="C",
+        provenance={"test": True},
+        files=[file],
+        expected=1,
+        status="verified",
+    )
+    return dict(
+        schema_version=1,
+        year=2024,
+        redirector="root://example.org",
+        samples={"sample": s},
+        skim="synthetic",
+    )
+
+
+@pytest.mark.parametrize("fired", list(itertools.product((False, True), repeat=5)))
+def test_triggers(fired):
+    m, e, x = bits(dict(zip(PATHS, fired)).__getitem__)
+    assert (m, e, x) == (any(fired[:3]), fired[3], fired[4])
+    for c, ok in enumerate((e, m or x, m)):
+        assert channel_mask(c, m, e, x) == ok
+        if ok:
+            winners = [
+                p
+                for p in ["EGamma0", "EGamma1", "Muon0", "Muon1", "MuonEG"]
+                if accepts(ds(p), c, m, e, x)
+            ]
+            assert winners == (
+                ["EGamma0", "EGamma1"]
+                if c == 0
+                else ["Muon0", "Muon1"]
+                if m
+                else ["MuonEG"]
+            )
+
+
+@pytest.mark.parametrize("bad", ["MuonEG0", "Muon", "EGamma", "MuonEG1", "Muon1Extra"])
+def test_pd(bad):
+    with pytest.raises(ValueError):
+        primary(ds(bad))
+
+
+def test_selection():
+    events = [example(), example(-1, -1), example(1, 1), example(trigger=CROSS)]
+    for score in [0.995, 0.994, 1.01, np.nan, np.inf, -1.0]:
+        events.append(example(score=score))
+    for k in ["TopbWq", "TopbWqq", "TopbWtauhv"]:
+        e = example()
+        e["FatJet"][1]["globalParT3_" + k] = 0.01
+        events.append(e)
+    for field, cut in [("Electron", 55), ("FatJet", 300)]:
+        e = example()
+        e[field][1]["pt"] = cut
+        events.append(e)
+    for field, cut in [("Electron", 100), ("FatJet", 450)]:
+        e = example()
+        for obj in e[field]:
+            obj["pt"] = cut
+        events.append(e)
+    for k in FLAGS:
+        e = example()
+        e["Flag"][k] = False
+        events.append(e)
+    for i, e in enumerate(events):
+        e["source_entry"] = i
+    counts, a = select_chunk(ak.Array(events), "fixture", data=True, mode="controls")
+    assert list(a["sourceEntry"]) == [0, 1] and list(a["chargeCategory"]) == [0, -1]
+    assert all(set(v) == {"OS", "--"} for v in counts.values())
+    with pytest.raises(ValueError):
+        select_chunk(ak.Array(events), "fixture", data=True)
+    for mode, n in [("++", 1), ("OS", 1), ("--", 1), ("all", 3)]:
+        c, a = select_chunk(ak.Array(events), "fixture", data=False, mode=mode)
+        assert c["Final selected mode"] == dict(n=n, sumw=-2 * n, sumw2=4 * n)
+
+
+def test_competition_no_rerank():
+    e = example(1, 1)
+    for g in ["Electron", "FatJet", "PFCand", "FatJetPFCand"]:
+        e[g].append(copy.deepcopy(e[g][1]))
+    for g in ["Electron", "FatJet", "PFCand"]:
+        e[g][2]["phi"] = -2.6
+    e["FatJet"][2]["globalParT3_QCD"] = 0.002
+    e["Electron"][2]["charge"] = -1
+    e["FatJetPFCand"][2].update(jetIdx=2, pfCandIdx=2)
+    _, a = select_chunk(ak.Array([e]), "fixture", data=True, mode="controls")
+    assert not len(a["event"])
+    e["Electron"][0]["charge"] = -1
+    e["FatJet"][0]["pt"] = e["FatJet"][1]["pt"] = 420.0
+    e["Electron"][0]["pt"] = e["Electron"][1]["pt"] = 90.0
+    _, a = select_chunk(ak.Array([e]), "fixture", data=True, mode="controls")
+    assert len(a["event"]) == 1 and a["AK8_1_pt"][0] == 420 and a["lep1_pt"][0] == 90
+
+
+def test_pf_tunep():
+    rows = []
+    for raw in [53.0, 200.0, 201.0]:
+        e = example(trigger=MU[0])
+        e["Muon"][0].update(pt=raw, phi=0.0, tunepRelPt=0.2)
+        e["Electron"][0]["pt"] = 20.0
+        e["PFCand"][0]["pdgId"] = 13
+        rows.append(e)
+    _, a = select_chunk(ak.Array(rows), "fixture", data=True, mode="controls")
+    assert list(a["lep0_pt"]) == [200.0]
+    for change in [dict(pdgId=11), dict(eta=0.021)]:
+        e = copy.deepcopy(rows[1])
+        e["PFCand"][0].update(change)
+        _, a = select_chunk(ak.Array([e]), "fixture", data=True, mode="controls")
+        assert not len(a["event"])
+
+
+def test_overlap():
+    row = dict(
+        key=[1, 2, 3],
+        sign=0,
+        ch=1,
+        owner="Muon",
+        allowed=True,
+        triggers=[True, False, False, False, True],
+        objects="same",
+        low_jet=False,
+        low_lep=False,
+    )
+    records = {
+        "b": dict(dataset=ds("Muon0"), rows=[row, row], diagnostics=[]),
+        "a": dict(
+            dataset=ds("MuonEG"), rows=[], diagnostics=[dict(row, allowed=False)]
+        ),
+    }
+    keep, unique, gaps, counts = group(records)
+    assert keep == {"a": [], "b": [0]} and len(unique) == 1 and not gaps
+    assert len(group({"a": records["a"]})[2]) == 1
+    for change in [
+        dict(objects="different"),
+        dict(sign=-1),
+        dict(triggers=[True, True, False, False, True]),
+    ]:
+        bad = copy.deepcopy(records)
+        bad["b"]["rows"][1] = dict(row, **change)
+        with pytest.raises(ValueError):
+            group(bad)
+
+
+@pytest.mark.parametrize("data", [True, False])
+def test_end_to_end(tmp_path, data):
+    path = tmp_path / "in.root"
+    rows = [example(), example(), example(-1, -1)]
+    rows[2]["event"] = 20
+    j = catalog(fixture(path, rows, data), data)
+    cfg = dict(
+        type="data" if data else "background",
+        mode="controls" if data else "all",
+        output=str(tmp_path / "out"),
+    )
+    p = plan(j, cfg, cfg["type"])
+    run = initialize(tmp_path, p)
+    assert not pending(p, {}, [p["tasks"][0]["id"]])
+    save(run / "reports" / "failed.json", dict(status="failed"))
+    assert local_run(run, {j["samples"]["sample"]["files"][0]["lfn"]: path}) == 1
+    assert local_run(run) == 0
+    r = next(iter(receipts(run, p).values()))
+    assert len(r["rows"]) == 3
+    finish(run)
+    dest = run / ("subset_control_files.json" if data else "selected_mc_files.json")
+    first = read(dest)
+    finish(run)
+    assert first == read(dest)
+    url = next(iter(first.values()))[0]
+    actual, schema, a = inspect(url, data, r["dataset"])
+    assert len(actual) == (2 if data else 3) and len(a) == 37
+    assert ("genWeight" in schema) != data and "extra" in schema
+    with pytest.raises(ValueError):
+        inspect(url, data, r["dataset"], expected=[])
+    bad = copy.deepcopy(j)
+    bad["samples"]["sample"]["files"] *= 2
+    bad["samples"]["sample"]["expected"] = 2
+    with pytest.raises(ValueError):
+        validate(bad)
+    j["samples"]["sample"]["status"] = "pending"
+    with pytest.raises(ValueError):
+        choose(j)
+
+
+def test_empty(tmp_path):
+    src = tmp_path / "empty.root"
+    fixture(src, [example(1, 1)], True)
+    r = process(src, tmp_path / "out.root", "fixture", True, ds("EGamma0"), "controls")
+    assert r["rows"] == r["diagnostics"] == []

@@ -1,0 +1,8 @@
+{
+  "schema_version":1,"year":2024,
+  "skim":"ge2lep-v1","redirector":"root://example.invalid",
+  "samples":{"Example_background":{"name":"Example_background","family":"Example",
+    "type":"background","source":"/Example/RunIII2024Example/NANOAODSIM","processing":"RunIII2024Example",
+    "stage":"ge2lep","status":"missing","expected":null,"files":[],
+    "provenance":{"reason":"Sanitized schema example. Supply verified CRAB outputs."}}}
+}
