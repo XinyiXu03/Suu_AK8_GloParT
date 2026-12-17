@@ -109,6 +109,7 @@ def finish(run, catalog=None, private=None):
     if p["category"] != "data":
         return merge_mc(run, records, base)
     history = {}
+    failed_owners = set()
     if private:
         require(catalog is not None, "catalog required")
         samples = choose(catalog, "data")
@@ -156,7 +157,12 @@ def finish(run, catalog=None, private=None):
         coverage = read(private / "coverage.json")
         require("MuonEG" in coverage["coverage"], "missing lumi audit")
         base += "/combined-" + digest([old["tag"], coverage])[:16]
-    keep, unique, missing, stats = group(records)
+        evidence = private / "owner_failures.json"
+        if evidence.exists():
+            review = read(evidence)
+            require(review["legacy_tag"] == old["tag"], "stale owner evidence")
+            failed_owners = set(review["verified_selection_failures"])
+    keep, unique, missing, stats = group(records, failed_owners)
     summary = dict(counts=stats, missing_owner_groups=len(missing), files=len(records))
     if history:
         summary["change"] = compare(history, unique)

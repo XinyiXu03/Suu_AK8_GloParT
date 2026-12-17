@@ -4,8 +4,18 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 from suu.core import IDS, channel, read, require, save
-from suu.overlap import agree
+import math
 from suu.selection import EVENT_SCHEMA
+
+
+# Historical numerical diagnostic only. Never used to select a copy.
+def agree(a, b):
+    return all(
+        a[k] == b[k] for k in ("ch", "sign", "owner", "triggers", "objects")
+    ) and all(
+        math.isclose(x, y, rel_tol=1.0e-5, abs_tol=1.0e-5)
+        for x, y in zip(a.get("derived", []), b.get("derived", []), strict=True)
+    )
 
 
 def values(cache, index, entry):

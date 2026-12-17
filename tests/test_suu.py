@@ -16,7 +16,7 @@ from suu.triggers import (
     accepts,
 )
 from suu.selection import select_chunk
-from suu.overlap import group
+from suu.overlap import group, compare, owner_token
 from suu.jobs import plan, initialize, local_run, receipts, pending
 from suu.core import inspect, process, read, save
 from suu.finalize import finish
@@ -247,8 +247,12 @@ def test_overlap():
     keep, unique, gaps, counts = group(records)
     assert keep == {"a": [], "b": [0]} and len(unique) == 1 and not gaps
     assert len(group({"a": records["a"]})[2]) == 1
+    changed = dict(row, objects="different", derived=[200, 3, 2000])
+    records["b"]["rows"][1] = changed
+    records["a"]["diagnostics"][0].update(objects="third", derived=[100, 2.8, 1600])
+    assert group(records)[0] == keep
+    assert compare({(1, 2, 3): changed}, unique) == {}
     for change in [
-        dict(objects="different"),
         dict(sign=-1),
         dict(triggers=[True, True, False, False, True]),
     ]:
@@ -303,3 +307,72 @@ def test_empty(tmp_path):
     fixture(src, [example(1, 1)], True)
     r = process(src, tmp_path / "out.root", "fixture", True, ds("EGamma0"), "controls")
     assert r["rows"] == r["diagnostics"] == []
+
+
+def test_owner_failure_and_unresolved_gap():
+    row = dict(key=[1, 2, 3], sign=0, ch=1, owner="Muon", allowed=False,
+               triggers=[True, False, False, False, True])
+    records = {"f": dict(dataset=ds("MuonEG"), rows=[], diagnostics=[row])}
+    key = tuple(row["key"])
+    assert group(records, {owner_token(key, "MuonEG")})[2] == [key]
+    keep, unique, gaps, counts = group(records, {owner_token(key, "Muon")})
+    assert keep == {"f": []} and not unique and not gaps
+    assert counts["owner_failed Muon OS emu"] == 1
+    assert group(records)[3]["missing Muon OS emu"] == 1
+
+
+def test_full_key_and_order():
+    row = dict(key=[1, 2, 3], sign=-1, ch=0, owner="EGamma", allowed=True,
+               triggers=[False, False, False, True, False], low_jet=False, low_lep=False)
+    rows = [dict(row, key=k) for k in ([1, 2, 3], [1, 3, 3], [2, 2, 3], [1, 2, 4])]
+    records = {
+        "a": dict(dataset=ds("EGamma1"), rows=[dict(row, objects="a")], diagnostics=[]),
+        "z": dict(dataset=ds("EGamma0"), rows=[dict(row, objects="z")], diagnostics=[]),
+        "b": dict(dataset=ds("EGamma0"), rows=rows, diagnostics=[]),
+    }
+    for order in itertools.permutations(records):
+        keep, unique, gaps, counts = group({k: records[k] for k in order})
+        assert keep == {"a": [], "z": [], "b": [0, 1, 2, 3]}
+        assert len(unique) == 4 and not gaps
+        assert unique[(1, 2, 3)] is rows[0]
+
+
+def test_complete_owner_copy(tmp_path):
+    # The preferred stream has the lower score and a different MET.
+    owner = example(score=0.996)
+    owner["PuppiMET"]["pt"] = 64.0
+    alt = example(score=0.999)
+    alt["PuppiMET"]["pt"] = 177.0
+    third = example(-1, -1)
+    third["event"] = 99
+    paths = [tmp_path / name for name in ("z.root", "a.root")]
+    first = fixture(paths[0], [example(1, 1), owner, alt], True)
+    second = fixture(paths[1], [alt, third], True)
+    doc = catalog(first, True)
+    other = catalog(second, True)["samples"]["sample"]
+    other.update(name="other", family="EGamma1", source=ds("EGamma1"))
+    doc["samples"]["other"] = other
+    cfg = dict(type="data", mode="controls", output=str(tmp_path / "out"))
+    recipe = plan(doc, cfg, "data")
+    run = initialize(tmp_path, recipe)
+    local_run(run, {first["lfn"]: paths[0], second["lfn"]: paths[1]})
+    finish(run)
+    manifest = read(run / "subset_control_files.json")
+    seen = set()
+    for dataset, urls in manifest.items():
+        for url in urls:
+            rows, _, a = inspect(url, True, dataset)
+            with uproot.open(url) as root:
+                events = root["Events"]
+                assert len(rows) == events.num_entries == 1
+                key = tuple(rows[0]["key"])
+                assert key not in seen and rows[0]["sign"] in (0, -1)
+                seen.add(key)
+                assert events["extra"].array(library="np")[0] == a["sourceEntry"][0] == 1
+                if dataset == ds("EGamma0"):
+                    assert events["PuppiMET_pt"].array(library="np")[0] == a["MET_pt"][0] == 64
+                    assert a["AK8_0_GloParT"][0] == pytest.approx(0.996)
+                    assert rows[0]["sign"] == 0
+                else:
+                    assert rows[0]["sign"] == -1
+    assert len(seen) == 2

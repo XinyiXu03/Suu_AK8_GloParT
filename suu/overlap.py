@@ -1,21 +1,21 @@
 """Control-only global reconciliation. Never invoked for simulation."""
 
-import math
 from collections import Counter, defaultdict
-from .core import require, channel
+from .core import require, channel, digest
 from .triggers import primary, owner, bits, PATHS
 
 
-def agree(a, b):
-    return all(
-        a[k] == b[k] for k in ("ch", "sign", "owner", "triggers", "objects")
-    ) and all(
-        math.isclose(x, y, rel_tol=1.0e-5, abs_tol=1.0e-5)
-        for x, y in zip(a.get("derived", []), b.get("derived", []), strict=True)
-    )
+def same_classification(a, b):
+    return all(a[k] == b[k] for k in ("ch", "sign", "owner", "triggers"))
 
 
-def group(records):
+def owner_token(key, family):
+    """Private link to a verified failed owner, never a replacement for the key."""
+    return digest([list(key), family])
+
+
+def group(records, failed_owners=()):
+    """Prefer the routed family, then PD name, stable input LFN and row order."""
     copies = defaultdict(list)
     keep = {k: [] for k in records}
     counts = Counter()
@@ -43,7 +43,7 @@ def group(records):
         first = values[0][-1]
         category = ("OS" if first["sign"] == 0 else "--") + " " + channel(first["ch"])
         for j, (wrong, pd, filekey, i, r) in enumerate(values):
-            require(agree(first, r), "inconsistent duplicate")
+            require(same_classification(first, r), "inconsistent classification")
             if wrong:
                 counts["not_owned " + pd + " " + category] += 1
             elif j:
@@ -56,8 +56,12 @@ def group(records):
                     if r[metric]:
                         counts[metric + " " + category] += 1
         if values[0][0]:
-            counts["missing " + first["owner"] + " " + category] += 1
-            missing.append(key)
+            family = first["owner"]
+            if owner_token(key, family) in failed_owners:
+                counts["owner_failed " + family + " " + category] += 1
+            else:
+                counts["missing " + family + " " + category] += 1
+                missing.append(key)
     return (
         {k: sorted(v) for k, v in keep.items()},
         unique,
@@ -83,7 +87,7 @@ def compare(old, new):
             ] += 1
     for k in old.keys() & new.keys():
         require(
-            all(old[k][m] == new[k][m] for m in ("sign", "ch", "objects", "triggers")),
+            same_classification(old[k], new[k]),
             "historical control changed",
         )
     return dict(counts)
