@@ -6,6 +6,7 @@ from pathlib import Path
 from suu.core import IDS, channel, read, require, save
 import math
 from suu.selection import EVENT_SCHEMA
+from lumis import unresolved
 
 
 # Historical numerical diagnostic only. Never used to select a copy.
@@ -38,6 +39,7 @@ def audit(private, cache, catalog):
         f["lfn"]: f["legacy_index"] for s in read(catalog)["samples"].values()
         for f in s["files"] if "legacy_index" in f
     }
+    lfns = {i: path for path, i in index.items()}
     groups = defaultdict(list)
     records = read(private / "legacy_checked.json")["records"]
     require(records.keys() == index.keys(), "inventory changed")
@@ -48,11 +50,14 @@ def audit(private, cache, catalog):
                 (not r["allowed"], rec["dataset"].split("/")[1], index[path], j, r)
             )
     hist, provisional, excluded, conflicts, fields, maximum = (Counter() for _ in range(6))
-    residual = missing = inconsistent = 0
+    residual = inconsistent = 0
+    gaps = unresolved(private)
+    missing = len(gaps)
+    failed = 0
     for copies in groups.values():
-        copies.sort(key=lambda item: item[:4])
+        copies.sort(key=lambda item: (item[0], item[1], lfns[item[2]], item[3]))
         wrong, pd, idx, n, a = copies[0]
-        missing += int(wrong)
+        failed += int(wrong and tuple(a["key"]) not in gaps)
         any_conflict = False
         for i, (other, family, src, entry, b) in enumerate(copies):
             label = channel(b["ch"]) + (" OS" if b["sign"] == 0 else " --")
@@ -76,7 +81,7 @@ def audit(private, cache, catalog):
         inconsistent += int(any_conflict)
     result = dict(historical=hist, provisional=provisional, excluded=excluded,
                   conflicts=conflicts, inconsistent_groups=inconsistent,
-                  residual=residual, missing=missing, differing_fields=fields,
+                  residual=residual, missing=missing, owner_failed=failed, differing_fields=fields,
                   max_absolute_difference=maximum)
     save(private / "control_diagnostics.json", result)
     print("Inconsistent groups", inconsistent, "missing owners", missing, "residual", residual)

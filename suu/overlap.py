@@ -1,7 +1,7 @@
 """Control-only global reconciliation. Never invoked for simulation."""
 
 from collections import Counter, defaultdict
-from .core import require, channel, digest
+from .core import require, channel, digest, read
 from .triggers import primary, owner, bits, PATHS
 
 
@@ -12,6 +12,15 @@ def same_classification(a, b):
 def owner_token(key, family):
     """Private link to a verified failed owner, never a replacement for the key."""
     return digest([list(key), family])
+
+
+def reviewed_failures(private, tag):
+    path = private / "owner_failures.json"
+    if not path.exists():
+        return set()
+    review = read(path)
+    require(review["legacy_tag"] == tag, "stale owner evidence")
+    return set(review["verified_selection_failures"])
 
 
 def group(records, failed_owners=()):

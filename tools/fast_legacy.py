@@ -13,11 +13,11 @@ from suu.core import (
     require,
     describe,
     source_id,
-    channel,
     IDS,
     FIELDS,
 )
 from suu.selection import select_chunk, EVENT_SCHEMA
+from suu.legacy import matches_receipt
 from suu.release import legacy_fingerprint
 from suu.catalog import choose
 from suu.overlap import group
@@ -123,13 +123,7 @@ def batch(pairs):
         rows = describe(part, b, True, ds)
         for row, old in zip(rows, x["receipt"]["rows"]):
             require(
-                row["key"] == old[:3]
-                and [
-                    "OS" if row["sign"] == 0 else "--",
-                    channel(row["ch"]),
-                    row["owner"],
-                ]
-                == old[3:],
+                matches_receipt(row, old),
                 "receipt mismatch",
             )
             require(

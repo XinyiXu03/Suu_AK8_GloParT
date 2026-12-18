@@ -137,19 +137,19 @@ def test_triggers(fired):
     assert (m, e, x) == (any(fired[:3]), fired[3], fired[4])
     for c, ok in enumerate((e, m or x, m)):
         assert channel_mask(c, m, e, x) == ok
-        if ok:
-            winners = [
-                p
-                for p in ["EGamma0", "EGamma1", "Muon0", "Muon1", "MuonEG"]
-                if accepts(ds(p), c, m, e, x)
-            ]
-            assert winners == (
-                ["EGamma0", "EGamma1"]
-                if c == 0
-                else ["Muon0", "Muon1"]
-                if m
-                else ["MuonEG"]
-            )
+        winners = {
+            pd for pd in ("EGamma0", "EGamma1", "Muon0", "Muon1", "MuonEG")
+            if accepts(ds(pd), c, m, e, x)
+        }
+        expected = set()
+        if c == 0 and e:
+            expected = {"EGamma0", "EGamma1"}
+        elif c == 1 and x:
+            expected = {"MuonEG"}
+        elif (c == 2 and m) or (c == 1 and m and not x):
+            expected = {"Muon0", "Muon1"}
+        assert winners == expected
+        assert bool(winners) == ok
 
 
 @pytest.mark.parametrize("bad", ["MuonEG0", "Muon", "EGamma", "MuonEG1", "Muon1Extra"])
@@ -231,7 +231,7 @@ def test_overlap():
         key=[1, 2, 3],
         sign=0,
         ch=1,
-        owner="Muon",
+        owner="MuonEG",
         allowed=True,
         triggers=[True, False, False, False, True],
         objects="same",
@@ -239,9 +239,9 @@ def test_overlap():
         low_lep=False,
     )
     records = {
-        "b": dict(dataset=ds("Muon0"), rows=[row, row], diagnostics=[]),
+        "b": dict(dataset=ds("MuonEG"), rows=[row, row], diagnostics=[]),
         "a": dict(
-            dataset=ds("MuonEG"), rows=[], diagnostics=[dict(row, allowed=False)]
+            dataset=ds("Muon1"), rows=[], diagnostics=[dict(row, allowed=False)]
         ),
     }
     keep, unique, gaps, counts = group(records)
@@ -310,15 +310,15 @@ def test_empty(tmp_path):
 
 
 def test_owner_failure_and_unresolved_gap():
-    row = dict(key=[1, 2, 3], sign=0, ch=1, owner="Muon", allowed=False,
+    row = dict(key=[1, 2, 3], sign=0, ch=1, owner="MuonEG", allowed=False,
                triggers=[True, False, False, False, True])
-    records = {"f": dict(dataset=ds("MuonEG"), rows=[], diagnostics=[row])}
+    records = {"f": dict(dataset=ds("Muon1"), rows=[], diagnostics=[row])}
     key = tuple(row["key"])
-    assert group(records, {owner_token(key, "MuonEG")})[2] == [key]
-    keep, unique, gaps, counts = group(records, {owner_token(key, "Muon")})
+    assert group(records, {owner_token(key, "Muon")})[2] == [key]
+    keep, unique, gaps, counts = group(records, {owner_token(key, "MuonEG")})
     assert keep == {"f": []} and not unique and not gaps
-    assert counts["owner_failed Muon OS emu"] == 1
-    assert group(records)[3]["missing Muon OS emu"] == 1
+    assert counts["owner_failed MuonEG OS emu"] == 1
+    assert group(records)[3]["missing MuonEG OS emu"] == 1
 
 
 def test_full_key_and_order():
@@ -376,3 +376,40 @@ def test_complete_owner_copy(tmp_path):
                 else:
                     assert rows[0]["sign"] == -1
     assert len(seen) == 2
+
+
+def test_both_triggers_root_routing(tmp_path):
+    from suu.legacy import matches_receipt
+
+    # Mixed flavour, with the muon matched to jet zero.
+    e = example(trigger=CROSS)
+    e["HLT"][MU[0]] = True
+    e["Electron"][0]["pt"] = 20.0
+    e["Muon"][0].update(pt=180.0, phi=0.0)
+    e["PFCand"][0]["pdgId"] = -13
+    src = tmp_path / "control.root"
+    fixture(src, [e], True)
+    records = {}
+    for pd in ("Muon0", "Muon1", "MuonEG", "EGamma0", "EGamma1"):
+        out = tmp_path / (pd + ".root")
+        r = process(src, out, "fixture", True, ds(pd), "controls")
+        records[pd] = dict(r, dataset=ds(pd))
+        rows, _, _ = inspect(out, True, ds(pd))
+        assert len(rows) == int(pd == "MuonEG")
+    keep, unique, gaps, _ = group(records)
+    assert not gaps and len(unique) == 1 and keep["MuonEG"] == [0]
+    assert group(dict(reversed(list(records.items()))))[0] == keep
+    row = next(iter(unique.values()))
+    assert matches_receipt(row, row["key"] + ["OS", "emu", "Muon"])
+    assert not matches_receipt(row, row["key"] + ["OS", "emu", "MuonEG"])
+    # Without a passing MuonEG copy, no fallback to either Muon stream.
+    del records["MuonEG"]
+    assert not group(records)[1] and len(group(records)[2]) == 1
+
+    fixture(tmp_path / "mc.root", [e], False)
+    result = process(tmp_path / "mc.root", tmp_path / "selected.root",
+                     "fixture", False, "/DY/test/NANOAODSIM", "all")
+    assert len(result["rows"]) == 1 and not result["diagnostics"]
+    assert result["pre_ownership_pre_dedup"]["Final selected mode"] == {
+        "n": 1, "sumw": -2.0, "sumw2": 4.0
+    }

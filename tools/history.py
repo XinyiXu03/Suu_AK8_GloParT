@@ -41,6 +41,7 @@ def recover(p):
 
 
 def explain(records):
+    """Reproduce v1 bookkeeping only. New routing requires the stored HLT bits."""
     groups = collections.defaultdict(list)
     for x in records:
         pd = x["source"]["dataset"].split("/")[1]

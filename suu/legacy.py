@@ -5,6 +5,16 @@ import awkward as ak
 import uproot
 from .core import inspect, source_id, require, FIELDS, IDS, digest, channel
 from .selection import select_chunk
+from .triggers import PATHS, bits
+
+
+def matches_receipt(row, old):
+    """The immutable v1 receipt records Muon-first ownership, even after rerouting."""
+    mu, _, _ = bits(lambda k: row["triggers"][PATHS.index(k)])
+    previous = "Muon" if row["ch"] == 1 and mu else row["owner"]
+    return old == row["key"] + [
+        "OS" if row["sign"] == 0 else "--", channel(row["ch"]), previous
+    ]
 
 
 def reselect(path, identity, dataset, record):
@@ -12,10 +22,7 @@ def reselect(path, identity, dataset, record):
     require(len(rows) == len(record["rows"]), "receipt length mismatch")
     for row, old in zip(rows, record["rows"]):
         require(
-            row["key"] == old[:3]
-            and row["ch"] in (0, 1, 2)
-            and ["OS" if row["sign"] == 0 else "--", channel(row["ch"]), row["owner"]]
-            == old[3:],
+            matches_receipt(row, old),
             "historical receipt mismatch",
         )
         require(

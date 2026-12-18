@@ -8,6 +8,21 @@ import subprocess
 from suu.core import read, save, require
 from suu.certification import mask
 from suu.triggers import primary
+from suu.overlap import group, reviewed_failures
+from suu.release import legacy_fingerprint
+
+
+def unresolved(private):
+    """Use reclassified controls. Historical receipt labels follow the v1 policy."""
+    old = read(private / "legacy_checked.json")
+    require(old["code"] == legacy_fingerprint(), "refresh legacy ownership first")
+    records = old["records"]
+    gaps = group(records, reviewed_failures(private, old["tag"]))[2]
+    families = {
+        tuple(row["key"]): row["owner"]
+        for rec in records.values() for row in rec["diagnostics"]
+    }
+    return {key: families[key] for key in sorted(gaps)}
 
 
 def pairs(doc):
@@ -55,15 +70,10 @@ def main(a, v, include_new):
                 "overlap or absent lumi coverage",
             )
             coverage["MuonEG"] |= vals
-    old = read(v / "old.json")
-    grouped = collections.defaultdict(list)
-    for x in old:
-        for row in x["receipt"]["rows"]:
-            grouped[tuple(row[:3])].append((primary(x["source"]["dataset"]), row[5]))
-    gap = collections.Counter()
-    for key, items in grouped.items():
-        expected = items[0][1]
-        if all(pd.rstrip("01") != expected for pd, _ in items):
+    gap = None
+    if (v / "legacy_checked.json").exists():
+        gap = collections.Counter()
+        for key, expected in unresolved(v).items():
             available = sum(
                 key[:2] in s
                 for pd, s in coverage.items()
@@ -75,7 +85,7 @@ def main(a, v, include_new):
         certified_in_scope=len(union),
         coverage={k: len(s) for k, s in coverage.items()},
         missing_in_scope={k: len(union - s) for k, s in coverage.items()},
-        missing_owner_lumis=dict(gap),
+        missing_owner_lumis=gap,
     )
     print(result)
     save(v / "coverage.json", result)

@@ -8,7 +8,7 @@ from collections import defaultdict
 from .core import require, save, read, digest, inspect, rewrite, copy
 from .jobs import publish, receipts, check_plan, sha
 from .release import legacy_fingerprint
-from .overlap import group, compare
+from .overlap import group, compare, reviewed_failures
 from .catalog import choose
 
 
@@ -157,14 +157,10 @@ def finish(run, catalog=None, private=None):
         coverage = read(private / "coverage.json")
         require("MuonEG" in coverage["coverage"], "missing lumi audit")
         base += "/combined-" + digest([old["tag"], coverage])[:16]
-        evidence = private / "owner_failures.json"
-        if evidence.exists():
-            review = read(evidence)
-            require(review["legacy_tag"] == old["tag"], "stale owner evidence")
-            failed_owners = set(review["verified_selection_failures"])
+        failed_owners = reviewed_failures(private, old["tag"])
     keep, unique, missing, stats = group(records, failed_owners)
     summary = dict(counts=stats, missing_owner_groups=len(missing), files=len(records))
-    if history:
+    if history and not missing:
         summary["change"] = compare(history, unique)
     save(run / "control_audit.json", summary)
     require(

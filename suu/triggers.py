@@ -40,8 +40,11 @@ def channel_mask(channel, mu, ee, cross):
 def owner(channel, mu, ee, cross):
     if not channel_mask(channel, mu, ee, cross):
         raise ValueError("channel trigger mismatch")
-    return "EGamma" if channel == 0 else "Muon" if mu else "MuonEG"
+    if channel == 0:
+        return "EGamma"
+    return "MuonEG" if channel == 1 and cross else "Muon"
 
 
 def accepts(dataset, channel, *fired):
-    return primary(dataset).rstrip("01") == owner(channel, *fired)
+    family = primary(dataset).rstrip("01")
+    return channel_mask(channel, *fired) and family == owner(channel, *fired)

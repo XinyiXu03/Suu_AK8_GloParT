@@ -6,18 +6,13 @@ import subprocess
 from pathlib import Path
 from lumis import pairs
 from suu.core import read, save
-from suu.triggers import primary
+from lumis import unresolved
 
 a, v = map(Path, sys.argv[1:3])
-groups = collections.defaultdict(list)
-for x in read(v / "old.json"):
-    for row in x["receipt"]["rows"]:
-        groups[tuple(row[:3])].append((primary(x["source"]["dataset"]), row[5]))
-missing = [
-    key
-    for key, c in groups.items()
-    if c[0][1] == "Muon" and not any(pd.rstrip("01") == "Muon" for pd, _ in c)
-]
+missing = [key for key, family in unresolved(v).items() if family == "Muon"]
+if not missing:
+    print("No unresolved Muon owners")
+    sys.exit(0)
 sources = collections.defaultdict(list)
 for path in sorted((a / "das-run-lumis").glob("Muon[01]__Run2024*__NANOAOD.json")):
     ds = "/" + path.stem.replace("__", "/")

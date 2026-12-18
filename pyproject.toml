@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "suu-ak8"
-version = "2.1.0"
+version = "2.2.0"
 requires-python = ">=3.12"
 dependencies = ["coffea==2026.11.0","uproot==5.7.8","awkward==2.15.1","vector==1.9.0","numpy==2.5.5"]
 
