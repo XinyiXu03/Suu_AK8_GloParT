@@ -14,6 +14,53 @@ import uproot
 from .release import fingerprint
 from .core import digest, save, read, require, process, copy, inspect
 from .catalog import choose
+from .triggers import primary
+
+
+DATA_FAMILIES = {"Muon0", "Muon1", "MuonEG", "EGamma0", "EGamma1"}
+
+
+def inventory(samples, pilot=0):
+    result = {}
+    for sample in samples:
+        files = sample["files"][: pilot or None]
+        expected = len(files) if pilot else sample["expected"]
+        result[sample["source"]] = dict(expected=expected, files_sha256=digest(files))
+    return result
+
+
+def check_data_scope(p):
+    scope = p["data_scope"]
+    require(
+        p["id"]
+        == digest([p["identity"], scope, p["pilot"], p["config_sha256"], p["release"]]),
+        "data plan changed",
+    )
+    files = {}
+    seen = set()
+    for t in p["tasks"]:
+        f = t["file"]
+        require(
+            t["type"] == "data"
+            and t["mode"] == "controls"
+            and t["release"] == p["release"]
+            and t["output"] == p["config"]["output"].rstrip("/")
+            and f["lfn"] not in seen,
+            "invalid data task",
+        )
+        seen.add(f["lfn"])
+        files.setdefault(t["dataset"], []).append(f)
+    actual = {
+        ds: dict(expected=len(fs), files_sha256=digest(fs)) for ds, fs in files.items()
+    }
+    require(actual == scope["planned"], "planned inventory changed")
+    if scope["full"]:
+        require(
+            not p["pilot"]
+            and actual == scope["inventory"]
+            and {primary(ds) for ds in actual} == DATA_FAMILIES,
+            "incomplete data inventory",
+        )
 
 
 def sha(path):
@@ -61,10 +108,22 @@ def plan(catalog, cfg, category, dataset=None, era=None, pilot=0):
             host=tasks[0]["host"],
         )
     )
+    metadata = {}
+    if data:
+        all_data = [s for s in catalog["samples"].values() if s["type"] == "data"]
+        full = (
+            not (dataset or era or pilot)
+            and {s["family"] for s in all_data} == DATA_FAMILIES
+        )
+        planned = inventory(samples, pilot)
+        scope = dict(full=full, inventory=inventory(all_data), planned=planned)
+        metadata = dict(identity=identity, data_scope=scope)
+        identity = digest([identity, scope, pilot, digest(cfg), release])
     for t in tasks:
         t.update(release=release, campaign=identity, output=cfg["output"].rstrip("/"))
         t["id"] = digest(t)
     return dict(
+        **metadata,
         task_list_sha256=digest(tasks),
         config_sha256=digest(cfg),
         id=identity,
@@ -102,6 +161,16 @@ def publish(local, url, data, ds, schema, rows):
     inspect(url, data, ds, schema, rows)
 
 
+def verify_input(path, f):
+    require(path.stat().st_size == f["bytes"], "size mismatch")
+    with uproot.open(path) as z:
+        require(
+            str(z.file.uuid) == f["uuid"] and z["Events"].num_entries == f["entries"],
+            "input identity",
+        )
+        return z["Events"].typenames()
+
+
 def execute(task, local=None):
     require(
         task["release"] == fingerprint()
@@ -115,14 +184,7 @@ def execute(task, local=None):
         path = Path(local) if local else Path(tmp) / "input.root"
         if not local:
             copy(identity, path)
-        require(path.stat().st_size == f["bytes"], "size mismatch")
-        with uproot.open(path) as z:
-            require(
-                str(z.file.uuid) == f["uuid"]
-                and z["Events"].num_entries == f["entries"],
-                "input identity",
-            )
-            schema = z["Events"].typenames()
+        schema = verify_input(path, f)
         out = Path(tmp) / "selected.root"
         r = process(path, out, identity, data, task["dataset"], task["mode"])
         url = None
@@ -187,6 +249,9 @@ def check_plan(run):
             and task["id"] == digest({k: v for k, v in task.items() if k != "id"}),
             "modified task",
         )
+    require(p["category"] == p["config"]["type"], "campaign category changed")
+    if p["category"] == "data":
+        check_data_scope(p)
     return p
 
 

@@ -100,3 +100,123 @@ def compare(old, new):
             "historical control changed",
         )
     return dict(counts)
+
+
+def investigate(run, plan, records, missing, task_ids):
+    """Recheck suggested owner inputs. Saved task IDs are hints, never approvals."""
+    from pathlib import Path
+    import tempfile
+    import numpy as np
+    import uproot
+    from .core import IDS, copy, save, select
+    from .jobs import verify_input
+
+    evidence = run / "owner_failures.json"
+    binding = dict(
+        campaign=plan["id"], inventory_sha256=digest(plan["data_scope"]["inventory"])
+    )
+    requested = set(task_ids)
+    if evidence.exists():
+        previous = read(evidence)
+        require(
+            all(previous[k] == v for k, v in binding.items()), "stale owner evidence"
+        )
+        requested.update(previous["checked_tasks"])
+    gaps = set(missing)
+    targets = {
+        tuple(r["key"]): r
+        for rec in records.values()
+        for r in rec["diagnostics"]
+        if tuple(r["key"]) in gaps
+    }
+    if not targets and not requested:
+        return set()
+    tasks = {t["id"]: t for t in plan["tasks"]}
+    require(requested <= tasks.keys(), "unknown owner input")
+    failures = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        for tid in sorted(requested):
+            task = tasks[tid]
+            ds, f = task["dataset"], task["file"]
+            family = primary(ds).rstrip("01")
+            wanted = {k: r for k, r in targets.items() if r["owner"] == family}
+            require(wanted, "unrelated owner input")
+            url = task["host"].rstrip("/") + "/" + f["lfn"]
+            path = Path(tmp) / "input.root"
+            copy(url, path)
+            verify_input(path, f)
+            matches = []
+            with uproot.open(path) as root:
+                tree = root["Events"]
+                ids = tree.arrays(IDS, library="np")
+                for key, row in wanted.items():
+                    positions = np.flatnonzero(
+                        np.logical_and.reduce(
+                            [ids[name] == value for name, value in zip(IDS, key)]
+                        )
+                    )
+                    for i in positions:
+                        hlt = tree.arrays(
+                            ["HLT_" + k for k in PATHS],
+                            entry_start=int(i),
+                            entry_stop=int(i) + 1,
+                            library="np",
+                        )
+                        require(
+                            [bool(hlt["HLT_" + k][0]) for k in PATHS]
+                            == row["triggers"],
+                            "inconsistent owner triggers",
+                        )
+                        matches.append((key, int(i)))
+            if matches:
+                _, selected, flow, _ = select(path, url, True, ds, "controls")
+                report = records[f["lfn"]]
+                require(
+                    [r for r in selected if r["allowed"]] == report["rows"]
+                    and [r for r in selected if not r["allowed"]]
+                    == report["diagnostics"]
+                    and flow == report["pre_ownership_pre_dedup"],
+                    "owner replay mismatch",
+                )
+                require(
+                    wanted.keys().isdisjoint(tuple(r["key"]) for r in selected),
+                    "passing owner missing from receipts",
+                )
+                for key, entry in matches:
+                    token = owner_token(key, family)
+                    failures.setdefault(token, []).append(
+                        dict(
+                            task=tid,
+                            dataset=ds,
+                            entry=entry,
+                            reason="present in verified input, failed control selection",
+                        )
+                    )
+            path.unlink()
+    absent, insufficient = [], []
+    for key, row in targets.items():
+        family = row["owner"]
+        token = owner_token(key, family)
+        if token in failures:
+            continue
+        candidates = {
+            i for i, t in tasks.items() if primary(t["dataset"]).rstrip("01") == family
+        }
+        complete = plan["data_scope"]["full"] and candidates and candidates <= requested
+        (absent if complete else insufficient).append(token)
+    if missing or requested:
+        save(
+            evidence,
+            dict(
+                **binding,
+                checked_tasks=sorted(requested),
+                targets={
+                    owner_token(k, r["owner"]): dict(key=list(k), owner=r["owner"])
+                    for k, r in targets.items()
+                },
+                verified_selection_failures=failures,
+                absent=sorted(absent),
+                insufficient=sorted(insufficient),
+            ),
+        )
+    return set(failures)

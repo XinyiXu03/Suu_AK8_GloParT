@@ -23,9 +23,20 @@ def main():
     p.add_argument("--run", type=Path)
     p.add_argument("--runtime", type=Path)
     p.add_argument("--combine", type=Path)
+    p.add_argument(
+        "--owner-input",
+        action="append",
+        default=[],
+        metavar="TASK_ID",
+        help="replay a candidate owner input during data finish (repeatable)",
+    )
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--offline", action="store_true")
     args = p.parse_args()
+    require(
+        not args.owner_input or (args.action == "finish" and not args.combine),
+        "--owner-input requires fresh finish",
+    )
     if args.action == "validate":
         for s in choose(
             read(args.catalog),
@@ -59,6 +70,14 @@ def main():
         return
     require(args.run, "specify --run")
     run = args.run.resolve()
+    if args.action == "finish":
+        require(not args.dry_run, "finish does not support dry run")
+        return finish(
+            run,
+            read(args.catalog) if args.combine else None,
+            args.combine,
+            owner_inputs=args.owner_input,
+        )
     recipe = check_plan(run)
     if args.action == "submit":
         require(args.runtime, "specify --runtime")
@@ -68,9 +87,6 @@ def main():
         print("successful", len(done), "expected", len(recipe["tasks"]))
         if not args.offline:
             print("queued including holds", len(active(recipe)))
-    else:
-        require(not args.dry_run, "finish does not support dry run")
-        finish(run, read(args.catalog) if args.combine else None, args.combine)
 
 
 if __name__ == "__main__":

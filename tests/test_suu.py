@@ -144,9 +144,9 @@ def test_triggers(fired):
         expected = set()
         if c == 0 and e:
             expected = {"EGamma0", "EGamma1"}
-        elif c == 1 and x:
+        elif c == 1 and x and not m:
             expected = {"MuonEG"}
-        elif (c == 2 and m) or (c == 1 and m and not x):
+        elif (c == 2 and m) or (c == 1 and m):
             expected = {"Muon0", "Muon1"}
         assert winners == expected
         assert bool(winners) == ok
@@ -231,7 +231,7 @@ def test_overlap():
         key=[1, 2, 3],
         sign=0,
         ch=1,
-        owner="MuonEG",
+        owner="Muon",
         allowed=True,
         triggers=[True, False, False, False, True],
         objects="same",
@@ -239,9 +239,9 @@ def test_overlap():
         low_lep=False,
     )
     records = {
-        "b": dict(dataset=ds("MuonEG"), rows=[row, row], diagnostics=[]),
+        "b": dict(dataset=ds("Muon1"), rows=[row, row], diagnostics=[]),
         "a": dict(
-            dataset=ds("Muon1"), rows=[], diagnostics=[dict(row, allowed=False)]
+            dataset=ds("MuonEG"), rows=[], diagnostics=[dict(row, allowed=False)]
         ),
     }
     keep, unique, gaps, counts = group(records)
@@ -254,6 +254,7 @@ def test_overlap():
     assert compare({(1, 2, 3): changed}, unique) == {}
     for change in [
         dict(sign=-1),
+        dict(ch=2),
         dict(triggers=[True, True, False, False, True]),
     ]:
         bad = copy.deepcopy(records)
@@ -311,7 +312,7 @@ def test_empty(tmp_path):
 
 def test_owner_failure_and_unresolved_gap():
     row = dict(key=[1, 2, 3], sign=0, ch=1, owner="MuonEG", allowed=False,
-               triggers=[True, False, False, False, True])
+               triggers=[False, False, False, False, True])
     records = {"f": dict(dataset=ds("Muon1"), rows=[], diagnostics=[row])}
     key = tuple(row["key"])
     assert group(records, {owner_token(key, "Muon")})[2] == [key]
@@ -395,15 +396,15 @@ def test_both_triggers_root_routing(tmp_path):
         r = process(src, out, "fixture", True, ds(pd), "controls")
         records[pd] = dict(r, dataset=ds(pd))
         rows, _, _ = inspect(out, True, ds(pd))
-        assert len(rows) == int(pd == "MuonEG")
+        assert len(rows) == int(pd in ("Muon0", "Muon1"))
     keep, unique, gaps, _ = group(records)
-    assert not gaps and len(unique) == 1 and keep["MuonEG"] == [0]
+    assert not gaps and len(unique) == 1 and keep["Muon0"] == [0]
     assert group(dict(reversed(list(records.items()))))[0] == keep
     row = next(iter(unique.values()))
     assert matches_receipt(row, row["key"] + ["OS", "emu", "Muon"])
     assert not matches_receipt(row, row["key"] + ["OS", "emu", "MuonEG"])
-    # Without a passing MuonEG copy, no fallback to either Muon stream.
-    del records["MuonEG"]
+    # Without a passing Muon copy, no fallback to MuonEG.
+    del records["Muon0"], records["Muon1"]
     assert not group(records)[1] and len(group(records)[2]) == 1
 
     fixture(tmp_path / "mc.root", [e], False)

@@ -42,7 +42,7 @@ def owner(channel, mu, ee, cross):
         raise ValueError("channel trigger mismatch")
     if channel == 0:
         return "EGamma"
-    return "MuonEG" if channel == 1 and cross else "Muon"
+    return "MuonEG" if channel == 1 and not mu else "Muon"
 
 
 def accepts(dataset, channel, *fired):

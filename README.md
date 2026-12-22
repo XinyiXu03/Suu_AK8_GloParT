@@ -1,101 +1,158 @@
-# Suu AK8 full-event skim
+# Suu AK8 dilepton selection
 
-Use this checkout on Linux x86-64 with ROOT, Coffea, CMS credentials and read access to the collaboration's UCSD files. Keep private production state outside Git. Source the host CMS tools where needed for DAS, VOMS and HTCondor. The package runs directly from the checkout.
+This package selects 2024 CMS events with two lepton-matched, GloParT-tagged AK8 jets. It writes the original selected NanoAOD entries and an aligned analysis tree. Data processing is restricted to opposite-sign (OS) and negative-negative (--) controls. Simulation retains signed generator weights.
 
-## Quick start
+## Repository
 
-~~~bash
+| Path | Purpose |
+|---|---|
+| `suu/selection.py`, `triggers.py`, `weights.py` | Object selection, pair ranking, HLT routing and weight sums |
+| `suu/core.py`, `certification.py`, `golden.json` | ROOT I/O, readback checks and certified luminosity sections |
+| `suu/catalog.py`, `jobs.py`, `batch.sh`, `__main__.py` | Catalog validation, immutable plans, workers and CLI |
+| `suu/overlap.py`, `finalize.py` | Ownership, deduplication and publication |
+| `suu/release.py`, `pins.json` | Source integrity checks |
+| `configs/`, `inputs/` | Configuration templates, catalog schema and sanitized example |
+| `tests/`, `tools/`, `Snakefile` | Automated tests, utilities and an optional local pilot |
+
+## Setup and tests
+
+Use a full Git clone on Linux x86-64. Start in the repository root. The explicit Conda lock supplies Python 3.12, PyROOT, Coffea, Uproot and XRootD. `environment.yml` lists the main dependencies. Installing the Python package alone does not supply ROOT or CERN batch tools.
+
+```bash
 umask 077
 export REPO="$PWD"
-conda create -y -p "$HOME/.conda/envs/suu-ak8" --file conda-linux-64.lock
-conda activate "$HOME/.conda/envs/suu-ak8"
+conda create -y -n suu-ak8 --file conda-linux-64.lock
+conda activate suu-ak8
 python -m pip install -r development.txt
 export PYTHONPATH="$REPO"
 export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
 python -m pytest -q
+python -m suu --help
+python -c 'from suu.release import fingerprint; print(fingerprint())'
+python tools/schema.py inputs/example.json
 python -m suu validate --catalog inputs/example.json
-~~~
+```
 
-The example contains no real inputs. Obtain the private catalog from the project maintainer through authorized storage. Set PRIVATE_CATALOG to its absolute path. Use a separate private working directory, with enough scratch space for a full input file and its selected copy.
+The example deliberately lists a missing sample. Tests use fixtures. Migration tests also need the Git object described below. Use a separate environment and import path for any other package named `suu`.
 
-~~~bash
-export CAT="${PRIVATE_CATALOG:?set the private catalog path}"
-export WORK="$(mktemp -d)"
-cd "$WORK"
-voms-proxy-info --timeleft
-python -m suu validate --catalog "$CAT"
-python -m suu validate --catalog "$CAT" --dataset Muon0 --era G
-python -m snakemake -s "$REPO/Snakefile" -n --cores 1 --config catalog="$CAT" settings="$REPO/configs/background.json" root="$WORK/runs" dataset=DY_HT2500_MLL120
-python -m suu local --catalog "$CAT" --root "$WORK/runs" --config "$REPO/configs/background.json" --dataset DY_HT2500_MLL120 --pilot 1
-python -m suu local --catalog "$CAT" --root "$WORK/runs" --config "$REPO/configs/data.json" --dataset Muon0 --era G --pilot 1
-~~~
+## Inputs and configuration
 
-Repeat the same local command to reuse successful receipts. The Snakefile runs validation and a one-file-per-sample local pilot when invoked without -n. Submission and finalization use the CLI below. Set X509_USER_PROXY to a private proxy on AFS if needed. Renew with `voms-proxy-init -voms cms -valid 192:00` using the site tools. Never put credentials into configs. Confirm UCSD read and write access before submitting.
+Use a private 2024 catalog matching `inputs/schema.json`. The upstream two-lepton skim requires at least two electrons or muons with raw pT > 25 GeV and |η| < 2.5 or 2.4 respectively. Keep the NanoAOD branches listed in `suu/core.py` as `REQUIRED`, including PF links, GloParT probabilities, HLT and event flags. MC requires `genWeight`. Data must omit it.
 
-## Inputs and provenance
+- Set `schema_version` to 1, `year` to 2024, and provide `skim`, a `root://` redirector and a `samples` mapping keyed by sample name.
+- Each sample needs a unique source, processing version, family, type, `stage: ge2lep`, provenance and file inventory. Data also needs the matching Run2024C–I era and DAS identity.
+- Mark a sample `verified` only after confirming coverage. Its positive `expected` count must match the file list. Each file needs a unique `lfn`, task, byte size, entry count and unique ROOT UUID. LFNs must contain `/nano_skims_leptons_ge2/` or, for recovered data with `original_lfn`, `/recovered_ge2lep/`.
 
-`inputs/schema.json` describes the catalog. `suu/catalog.py` checks cross-record constraints, source stage, UUID and LFN uniqueness and readiness. A file URL is the redirector plus a slash plus its absolute LFN. Override redirector in a private config. Unfiltered validate lists every status. Filters select exact sample name, DAS path or family, category and era. Requested incomplete sets fail. For a new sample supply a verified catalog record with a unique name, ordered files, original source identity, task and normalization evidence. Use `configs/signal.json --dataset Suu_M8000` only after a complete verified skim exists. Category-wide plans include every matching sample.
+Example local data configuration with a working-directory-relative output
 
-For the historical campaign, set BASE to the AK8 parent, SKIM to the original CRAB project parent containing crab_projects, and STATE to the private inventory directory. Regenerate from frozen evidence with the last command below. Run the earlier commands only to reconstruct evidence in a fresh private directory with access to the archives, DAS and UCSD.
+```json
+{"type": "data", "mode": "controls", "output": "./private-output"}
+```
 
-~~~bash
-cd "$REPO"
-mkdir -p "$STATE"
-python tools/history.py "$BASE/AK8_Data_2024" "$STATE"
-python tools/discover.py "$SKIM" "$STATE/evidence.json"
-python tools/muoneg_das.py "$STATE"
-python tools/check_storage.py "$BASE/AK8_Full_Event_Condor_EOS" "$STATE"
-python tools/lumis.py "$SKIM/audit_data_2024" "$STATE" --muoneg
-python tools/catalog.py "$BASE" "$SKIM" "$STATE" "$STATE/catalog.json"
-~~~
+Use `configs/background.json` or `configs/signal.json` for MC. The CLI accepts an optional redirector override in the config. Batch jobs also require the runtime archive digest.
 
-Append `--muoneg "$STATE/muoneg_2024_ge2lep_verified.json"` when verified. The input is keyed by exact DAS dataset. Each record needs status verified, certified_lumi_complete true, missing zero, expected count, and files with original_lfn, lfn, bytes, entries and uuid. Match all parent LFNs and the archived task timestamp. If recovery changes the layout, reconcile the recovery evidence before importing. A monitor with a different format needs conversion. Never assert certification based on file counts alone.
+## Physics selection
 
-Prepare missing MC separately from the original private signal campaigns or the missing CRAB parent. Verify each parent and file header, preserve original signed sums and cross-section references, reconcile retries, then add the verified rows. Never use a downstream selection, a partial test, or an original unskimmed sample as ge2lep input. Null normalization metadata remains unknown. No luminosity or cross-section scaling happens here.
+All momenta and masses below are in GeV. Data must pass the pinned golden JSON. Require at least one trigger below and all eight flags in `suu/triggers.py`.
 
-## Physics and privacy
+1. **Leptons.** Require at least two reconstructed leptons. Prefilter muons at raw pT > 53 and electrons at pT > 36. For muons above 200 multiply pT by `tunepRelPt`. Require pT > 55, with at least one selected lepton above 100. Muons need |η| < 2.4 and `highPtId == 2`. Electrons need |η| < 2.5 and `mvaNoIso_WP90`. Exclude 1.44 < |η| < 1.57 for electrons.
+2. **AK8 jets.** Require at least two FatJets with pT > 300 and |η| < 2.4, including one above 450. Require `neHEF < 0.99`, `neEmEF < 0.90`, `nConstituents > 1`, `chHEF > 0.01` and `chMultiplicity > 0`.
+3. **Matching.** A lepton must lie within ΔR < 0.8 of the jet and ΔR < 0.02 of a same-flavor PF candidate linked through `FatJetPFCand` to that original jet index. Keep the highest-pT matched lepton per jet. Require two matched jets.
+4. **Tagging and ranking.** Use the six `FatJet_globalParT3_*` probabilities below. Each must be finite and in [0, 1], with positive denominator.
 
-`suu/selection.py` shares one 37-field Analysis schema and selector. The frozen MC selector digest is `3a26fbe394f6884aede30ab0de0c533b089227108682ae87bbfc19cb89410ef1`. Historical data comparison uses the separately pinned surviving selector. For a staged catalog file run `python tools/compare_pilot.py "$CAT" "$STAGED" "$REFERENCE" "$WORK/check"` with a trusted MC payload.zip or data selector.py. Use a fresh output per test.
+```text
+pTop = TopbWev + TopbWmv
+D = pTop / (pTop + QCD + TopbWq + TopbWqq + TopbWtauhv)
+```
 
-Preserve event-level leading thresholds of 100 and 450 GeV. Keep original jet indices and four-vectors, use TuneP above 200 GeV, match a same-flavour PF candidate within 0.02 and lepton within 0.8, and take the hardest matched lepton per jet. The numerator sums TopbWev and TopbWmv. Add QCD, TopbWq, TopbWqq and TopbWtauhv to form the denominator. Reject invalid scores. Both tags must exceed 0.995 and wrapped separation must exceed 2. Rank once by tag product. Apply mll above 20 GeV, the ee Z veto and PuppiMET above 50 GeV. Never rerank after a veto.
+Require |Δφ| > 2 radians and **D > 0.995 on both jets**. Choose the eligible pair maximizing D₁ × D₂ across all charges. The 100 and 450 thresholds apply to the event before ranking. The winning pair need not contain the leading objects.
 
-`suu/triggers.py` defines the five paths and eight flags. Missing branches fail. Data uses certification, unit weights and only OS and negative same-sign controls, including private diagnostics. MC retains signed genWeight and n, sumw, sumw2. The nominal cutflow precedes ownership and deduplication. Never share receipts, diagnostic rows or event keys. Keep the local catalog private even when Git can accommodate its size.
+**Controls and event cuts.** Blind positive-positive data immediately after ranking, without choosing another pair. Require mℓℓ > 20, veto 76 < mℓℓ < 106 for ee, require PuppiMET pT > 50 and apply the channel trigger.
 
-## Collision ownership and MC weights in v2.2.0
+### Triggers and ownership
 
-| Channel | MC acceptance | Mandatory collision data owner |
+The names below omit the NanoAOD `HLT_` prefix.
+
+- **M** = `Mu50` OR `HighPtTkMu100` OR `CascadeMu100`
+- **E** = `DoubleEle33_CaloIdL_MW`
+- **X** = `Mu37_Ele27_CaloIdL_MW`
+
+| Channel | Passing condition | Data owner |
 |---|---|---|
-| ee | Tee | EGamma0/1 when Tee |
-| μμ | Tmu | Muon0/1 when Tmu, regardless of Tx |
-| eμ | Tmu OR Tx | MuonEG when Tx, including Tmu AND Tx |
-| eμ | Tmu OR Tx | Muon0/1 when Tmu AND NOT Tx |
+| ee | E | EGamma0 or EGamma1 |
+| μμ | M | Muon0 or Muon1 |
+| eμ | M, including M and X | Muon0 or Muon1 |
+| eμ | X and no M | MuonEG |
 
-Tmu = Mu50 OR HighPtTkMu100 OR CascadeMu100. Tee = DoubleEle33_CaloIdL_MW. Tx = Mu37_Ele27_CaloIdL_MW. All other dataset and channel combinations are rejected. Only eμ in Muon0/1 has the Tx veto. MC has no primary dataset restriction.
+Reject all other combinations. MC uses the same channel triggers without dataset ownership. MC modes are `all`, `OS`, `--` and `++`.
 
-The v1 receipt owner is historical metadata. Recompute current ownership from the five stored HLT bits after the common pair choice. Use a separate release directory. Verify prior failures only for the same collision and designated owner. A passing nonowner with a pending MuonEG copy remains unresolved until the owner is checked. Rerun the lumi diagnostics after preparing the release-specific legacy records.
+For data, group copies by `(run, luminosityBlock, event)`. Channel, sign, owner and all five trigger decisions must agree. Among passing owner copies, choose the first by primary dataset name, input LFN and row position. Nonowners are diagnostic only. An unresolved owner blocks publication. A targeted replay can verify an owner-selection failure, which excludes the group. There is no fallback.
 
-For data, group by the full (run, luminosityBlock, event) tuple. Require a passing copy from the trigger owner. Break ties by primary dataset name, input LFN and row position in ascending order. Keep Events and Analysis together from that copy. Never rank streams by reconstruction quality. Numerical differences between copies are diagnostic only. Verify the selected file against its own receipt and check global key uniqueness after readback.
+## Local pilot
 
-A nonowner cannot rescue a rejected owner. After a private control trace verifies that the owner was in the skim and failed selection, record its evidence in owner_failures.json under the private state directory. Use legacy_tag from the corresponding checked inventory. The verified_selection_failures map uses suu.overlap.owner_token(key, family) as its key, with the trace reference, dataset and reason as its value. Never infer rejection from absence in the selected outputs. Without evidence the case stays unresolved. Full input coverage checks apply independently. Keep this file and the control traces outside Git.
+Use a valid CMS proxy, XRootD access and scratch space for the input and selected copy. Set `CAT` to a private catalog and `SAMPLE` to one verified data sample name. Run the following blocks in the same Bash session.
 
-MC bypasses collision deduplication. An empty weighted step contributes zero to n, sumw and sumw2. Nonempty steps retain signed weights and reject nonfinite values. This has no effect on the original normalization.
-
-## Batch, recovery and final audit
-
-Use a fresh private EOS run root and a fresh writable XRootD output prefix. Set EOS_RUNS, DEST and RUNTIME to these paths and the approved EOS environment.tar.gz. Example for one bounded pilot follows.
-
-~~~bash
-module load lxbatch/eossubmit
+```bash
+: "${CAT:?Set the absolute catalog path}" "${SAMPLE:?Set a data sample name}"
+WORK=$(mktemp -d)
 cd "$WORK"
-python -c 'import json,sys; print(json.dumps(dict(json.load(open(sys.argv[1])),output=sys.argv[2])))' "$REPO/configs/background.json" "$DEST" > batch.json
-RUN=$(python -m suu plan --root "$EOS_RUNS" --catalog "$CAT" --config batch.json --dataset DY_HT2500_MLL120 --pilot 1)
+python "$REPO/tools/schema.py" "$CAT"
+python -m suu validate --catalog "$CAT" --category data --dataset "$SAMPLE"
+python -m suu local --catalog "$CAT" --config "$REPO/configs/data.json" \
+  --root "$WORK/runs" --dataset "$SAMPLE" --pilot 1 --dry-run
+```
+
+Remove `--dry-run` to process one file per matching dataset. Repeating the same local command reuses successful receipts. Pilot plans cannot publish.
+
+## CERN HTCondor
+
+Use a fresh, private EOS directory `EOS_RUNS`, a fresh writable XRootD prefix `DEST` and a reviewed Conda-pack archive `RUNTIME` named `environment.tar.gz` on EOS. The worker checks its SHA-256, activates it and runs `conda-unpack`. The example verifies the digest pinned in the template. For a different reviewed archive, point the snippet at a private template with its reviewed digest.
+
+```bash
+module load lxbatch/eossubmit
+export X509_CERT_DIR=/cvmfs/grid.cern.ch/etc/grid-security/certificates
+voms-proxy-info -timeleft
+: "${EOS_RUNS:?Set EOS run root}" "${DEST:?Set fresh root:// prefix}" "${RUNTIME:?Set archive path}"
+export DEST RUNTIME
+python - <<'PY'
+import hashlib, json, os
+from pathlib import Path
+cfg = json.loads((Path(os.environ["REPO"]) / "configs/data.json").read_text())
+with open(os.environ["RUNTIME"], "rb") as f:
+    if hashlib.file_digest(f, "sha256").hexdigest() != cfg["runtime_sha256"]:
+        raise SystemExit("Runtime digest mismatch")
+cfg["output"] = os.environ["DEST"]
+Path("batch.json").write_text(json.dumps(cfg))
+PY
+RUN=$(python -m suu plan --category data --catalog "$CAT" \
+  --config batch.json --root "$EOS_RUNS")
 python -m suu submit --run "$RUN" --runtime "$RUNTIME" --dry-run
+```
+
+Check `plan.json` for full scope, all five families and the expected inventory. Submit dry runs write task and submission files and query the scheduler. Use separate local and batch run roots. The CLI submits all pending tasks together. Check scheduler limits before using it for large campaigns.
+
+```bash
+# Submit only after reviewing the plan and dry run.
+python -m suu submit --run "$RUN" --runtime "$RUNTIME"
 python -m suu status --run "$RUN"
-~~~
+condor_q -constraint "SuuCampaign==\"${RUN##*/}\"" -totals
+```
 
-For actual submission omit `--dry-run`. For a full approved sample omit `--pilot 1` when planning. Check status and condor_q, inspect holds and private reports, then repeat submit for missing tasks only. An unchanged plan reuses its campaign ID. A new release, input or config gets a different ID. After reviewing source changes run `python tools/pin.py` and repeat tests and comparisons. For a rebuilt conda-pack archive update runtime_sha256 in the private config after review.
+Use `python -m suu status --run "$RUN" --offline` for receipts alone. Inspect failures and holds before repeating submission. Only missing tasks outside the active queue are eligible. Once every input has succeeded and the queue is empty, finalize the run.
 
-Run `python -m suu finish --run "$RUN"` for a complete nonpilot plan. MC merges per sample with hadd. Standalone data writes only subset_control_files.json. For the 2024 migration stage the original control shards using `python tools/stage_controls.py "$STATE/old.json" "$WORK/controls"` and run `python tools/fast_legacy.py "$STATE" "$WORK/controls" "$CAT"`. A legacy_checked file records per-shard checks only. If grouping fails, diagnose with `python tools/control_report.py "$STATE" "$WORK/controls" "$CAT"`. Never publish on a failed check.
+```bash
+python -m suu finish --run "$RUN"
+```
 
-The private continuation expects settings.json (base, skim, runtime, output), setup.sh exporting MC_BASE and X509_USER_PROXY, the inventory and coverage files, legacy checks, and tests.json recording the passed release. Run `bash tools/resume.sh "$STATE" "$STATE/muoneg_2024_ge2lep_verified.json"` for preflight. Append `--launch` for the MuonEG pilot, outstanding tasks and combination. To recheck an existing complete MuonEG run use `python -m suu finish --run "$RUN" --catalog "$CAT" --combine "$STATE"`. Full combination requires the exact 2024 source set. Unresolved owners, conflicting classifications or trigger bits, unreviewed lumi gaps and incomplete receipts prevent release. Reopen both trees, verify alignment and uniqueness, and use selected_data_files.json only after successful final readback. No MC event deduplication.
+If blocked, inspect `control_audit.json` and private `owner_failures.json` when present. Use repeated `--owner-input TASK_ID` arguments to `finish` only for evidence-backed candidate inputs. Rechecking data invalidates previous manifests and cutflow before validation. Keep the run directory private.
 
+## Outputs and limitations
+
+- `reports/*.json` holds per-input receipts. ROOT files pair original `Events` with entry-aligned `Analysis` containing source references, leptons, jet indices and scores, masses, MET, channel, charge and weight. Empty data selections have no ROOT URL.
+- Full data finalization verifies readback and global uniqueness, reuses intact shards and writes cleaned copies where needed. Use `selected_data_files.json` for analysis. Filtered nonpilot data plans write `subset_control_files.json`.
+- `data_cutflow.json` gives raw OS and -- counts from ranked pair through channel trigger before ownership and deduplication, reconciliation and unique yields. Data weights are one.
+- MC bypasses collision deduplication. Receipts store `n`, signed `sumw` and `sumw2` by stage under `pre_ownership_pre_dedup`. Finalization uses `hadd` per dataset and writes `selected_mc_files.json`. Preserve original pre-skim generator sums separately. Cross sections and integrated luminosity are external inputs. No normalization is applied here.
+
+## Historical migration
+
+`suu/legacy.py` and the history, staging, comparison and resume tools support archived workflows. They require private provenance or previous releases. The migration tests use `git archive` on commit `f8ef63ca38b0de3f6f0d02b2ba8d375c578a5a5e`. A source ZIP or shallow clone may lack it. Fresh campaigns use the workflow above.

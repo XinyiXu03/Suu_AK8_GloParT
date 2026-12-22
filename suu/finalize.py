@@ -5,33 +5,28 @@ import uuid
 import subprocess
 from pathlib import Path
 from collections import defaultdict
-from .core import require, save, read, digest, inspect, rewrite, copy
-from .jobs import publish, receipts, check_plan, sha
-from .release import legacy_fingerprint
-from .overlap import group, compare, reviewed_failures
-from .catalog import choose
+from .core import require, save, read, digest, inspect, rewrite, copy, source_id
+from .jobs import publish, receipts, check_plan
+from .overlap import group, investigate
 
 
-def checked(report, data, original=False):
-    rows = report["original"] if original else report["rows"]
+def checked(report, data):
+    rows = report["rows"]
     actual, schema, _ = inspect(report["url"], data, report["dataset"], expected=rows)
-    if original and report.get("content_sha256"):
-        require(sha(report["url"]) == report["content_sha256"], "v1 content changed")
-    else:
-        require(digest(schema) == report["schema_hash"], "schema changed")
+    require(digest(schema) == report["schema_hash"], "schema changed")
     return schema
 
 
 def clean(run, key, r, ns, base):
-    old = "original" in r
     selected = [r["rows"][i] for i in ns]
-    if not old and len(ns) == len(r["rows"]):
+    if len(ns) == len(r["rows"]):
         checked(r, True)
         return r
     marker = run / "cleaned" / (digest([base, key, r["url"], selected]) + ".json")
     if marker.exists():
         result = read(marker)
         require(result["rows"] == selected, "stale cache")
+        require(result["url"].startswith(base + "/cleaned/"), "foreign cleaned output")
         checked(result, True)
         return result
     with tempfile.TemporaryDirectory() as tmp:
@@ -40,14 +35,9 @@ def clean(run, key, r, ns, base):
             copy(r["url"], src)
         else:
             src = Path(r["url"])
-        schema = checked(dict(r, url=str(src)), True, old)
-        indices = (
-            [i for i, x in enumerate(r["original"]) if x["allowed"]]
-            if old
-            else list(range(len(r["rows"])))
-        )
+        schema = checked(dict(r, url=str(src)), True)
         out = Path(tmp) / "clean.root"
-        rewrite(src, out, [indices[i] for i in ns])
+        rewrite(src, out, ns)
         inspect(out, True, r["dataset"], schema, selected)
         url = base + "/cleaned/" + uuid.uuid4().hex + ".root"
         publish(out, url, True, r["dataset"], schema, selected)
@@ -99,81 +89,127 @@ def merge_mc(run, records, base):
     save(run / "selected_mc_files.json", manifest)
 
 
-def finish(run, catalog=None, private=None):
+STAGES = ("Ranked pair", "mll > 20", "Z veto", "MET > 50", "Channel trigger")
+
+
+def data_cutflow(records, unique, stats):
+    pre = {stage: {"OS": 0, "--": 0} for stage in STAGES}
+    counts = {}
+    yields = {ch: {"OS": 0, "--": 0} for ch in ("ee", "emu", "mumu")}
+    for report in records.values():
+        flow = report["pre_ownership_pre_dedup"]
+        require(not flow or flow.keys() == pre.keys(), "unexpected data stages")
+        for label, sign in (("OS", 0), ("--", -1)):
+            selected = sum(
+                r["sign"] == sign for r in report["rows"] + report["diagnostics"]
+            )
+            require(
+                flow.get("Channel trigger", {}).get(label, 0) == selected,
+                "receipt cutflow mismatch",
+            )
+        for stage, values in flow.items():
+            require(values.keys() == pre[stage].keys(), "unexpected control categories")
+            for sign, n in values.items():
+                require(type(n) is int and n >= 0, "invalid control count")
+                pre[stage][sign] += n
+    for label, sign in (("OS", 0), ("--", -1)):
+
+        def count(kind):
+            return sum(
+                n
+                for key, n in stats.items()
+                if key.startswith(kind + " ") and key.split()[-2] == label
+            )
+
+        for ch in yields:
+            yields[ch][label] = stats.get(f"unique {label} {ch}", 0)
+        final = sum(row["sign"] == sign for row in unique.values())
+        owners = sum(row["sign"] == sign for r in records.values() for row in r["rows"])
+        total = pre["Channel trigger"][label]
+        require(
+            total == owners + count("not_owned")
+            and owners == final + count("duplicate")
+            and final == count("unique"),
+            "data cutflow accounting mismatch",
+        )
+        counts[label] = dict(
+            selected_copies=total,
+            designated_owner_copies=owners,
+            nonowner_copies=count("not_owned"),
+            duplicates_removed=count("duplicate"),
+            unresolved_owner_groups=count("missing"),
+            verified_owner_selection_failures=count("owner_failed"),
+            final_unique_events=final,
+        )
+    return dict(pre_ownership_pre_dedup=pre, reconciliation=counts, final_unique=yields)
+
+
+def finish(run, catalog=None, private=None, *, owner_inputs=()):
+    if private:
+        from .legacy import combine
+
+        require(
+            catalog is not None and not owner_inputs,
+            "legacy combination requires catalog",
+        )
+        return combine(run, catalog, private)
     p = check_plan(run)
     require(not p["pilot"], "pilot cannot publish")
+    data = p["category"] == "data"
+    if data:
+        # Invalidate a previous publication before rechecking mutable receipts/evidence.
+        for name in (
+            "selected_data_files.json",
+            "subset_control_files.json",
+            "data_cutflow.json",
+        ):
+            (run / name).unlink(missing_ok=True)
     done = receipts(run, p)
-    require(set(done) == {t["id"] for t in p["tasks"]}, "incomplete receipts")
+    missing_tasks = {t["id"] for t in p["tasks"]} - done.keys()
+    if missing_tasks and data:
+        save(
+            run / "control_audit.json",
+            dict(campaign=p["id"], unprocessed_inputs=sorted(missing_tasks)),
+        )
+    require(not missing_tasks, "incomplete receipts")
     records = {t["file"]["lfn"]: done[t["id"]] for t in p["tasks"]}
     base = p["config"]["output"].rstrip("/") + "/" + p["id"]
-    if p["category"] != "data":
+    if not data:
+        require(not owner_inputs, "owner input requires data")
         return merge_mc(run, records, base)
-    history = {}
-    failed_owners = set()
-    if private:
-        require(catalog is not None, "catalog required")
-        samples = choose(catalog, "data")
+    full = p["data_scope"]["full"]
+    for task in p["tasks"]:
+        r = done[task["id"]]
+        f = task["file"]
+        expected = source_id(task["host"].rstrip("/") + "/" + f["lfn"])
         require(
-            len(samples) == 40 and sum(x["family"] == "MuonEG" for x in samples) == 8,
-            "2024 inventory incomplete",
+            all(
+                row["source"] == expected and 0 <= row["entry"] < f["entries"]
+                for row in r["rows"] + r["diagnostics"]
+            ),
+            "receipt source mismatch",
         )
+        prefix = f"{base}/parts/{task['sample']}/{task['id']}-"
         require(
-            {
-                f["lfn"]: f
-                for s in samples
-                if s["family"] == "MuonEG"
-                for f in s["files"]
-            }
-            == {t["file"]["lfn"]: t["file"] for t in p["tasks"]},
-            "MuonEG plan changed",
+            r["url"].startswith(prefix) if r["rows"] else r["url"] is None,
+            "foreign output",
         )
-        old = read(private / "legacy_checked.json")
-        require(old["code"] == legacy_fingerprint(), "legacy selector changed")
-        files = {
-            f["legacy_index"]: (s["source"], f)
-            for s in samples
-            for f in s["files"]
-            if "legacy_index" in f
-        }
-        require(
-            old["tag"]
-            == digest([legacy_fingerprint(), files, read(private / "old.json")]),
-            "legacy inventory changed",
-        )
-        require(not records.keys() & old["records"].keys(), "overlapping attempts")
-        for r in old["records"].values():
-            for row in r["original"]:
-                history[tuple(row["key"])] = row
-        records.update(old["records"])
-        require(
-            set(records) == {f["lfn"] for s in samples for f in s["files"]},
-            "combined coverage",
-        )
-        require(
-            {s["family"] for s in samples}
-            == {"EGamma0", "EGamma1", "Muon0", "Muon1", "MuonEG"},
-            "missing primary dataset",
-        )
-        coverage = read(private / "coverage.json")
-        require("MuonEG" in coverage["coverage"], "missing lumi audit")
-        base += "/combined-" + digest([old["tag"], coverage])[:16]
-        failed_owners = reviewed_failures(private, old["tag"])
-    keep, unique, missing, stats = group(records, failed_owners)
-    summary = dict(counts=stats, missing_owner_groups=len(missing), files=len(records))
-    if history and not missing:
-        summary["change"] = compare(history, unique)
-    save(run / "control_audit.json", summary)
-    require(
-        not missing, "missing owner copies; inspect private coverage before publication"
+    keep, unique, missing, stats = group(records)
+    failed = investigate(run, p, records, missing, owner_inputs)
+    if failed:
+        keep, unique, missing, stats = group(records, failed)
+    flow = data_cutflow(records, unique, stats)
+    summary = dict(
+        campaign=p["id"],
+        full=full,
+        counts=stats,
+        missing_owner_groups=len(missing),
+        files=len(records),
+        datasets=len(p["data_scope"]["planned"]),
+        reconciliation=flow["reconciliation"],
     )
-    if private:
-        require(
-            not any(coverage["missing_in_scope"].values())
-            or (private / "coverage_review.json").exists()
-            and read(private / "coverage_review.json")
-            == dict(approved=True, coverage_sha256=digest(coverage)),
-            "lumi discrepancies require documented review",
-        )
+    save(run / "control_audit.json", summary)
+    require(not missing, "missing owner copies; inspect private owner_failures.json")
     manifest = {r["dataset"]: [] for r in records.values()}
     seen = set()
     for key, r in sorted(records.items()):
@@ -187,7 +223,9 @@ def finish(run, catalog=None, private=None):
             seen.add(k)
         manifest[r["dataset"]].append(result["url"])
     require(seen == unique.keys(), "incomplete final readback")
+    if full:
+        save(run / "data_cutflow.json", flow)
     save(
-        run / ("selected_data_files.json" if private else "subset_control_files.json"),
+        run / ("selected_data_files.json" if full else "subset_control_files.json"),
         manifest,
     )
