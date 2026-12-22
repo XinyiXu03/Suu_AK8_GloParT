@@ -23,7 +23,7 @@ def reviewed_failures(private, tag):
     return set(review["verified_selection_failures"])
 
 
-def group(records, failed_owners=()):
+def group(records, failed_owners=(), upstream_absences=()):
     """Prefer the routed family, then PD name, stable input LFN and row order."""
     copies = defaultdict(list)
     keep = {k: [] for k in records}
@@ -68,6 +68,8 @@ def group(records, failed_owners=()):
             family = first["owner"]
             if owner_token(key, family) in failed_owners:
                 counts["owner_failed " + family + " " + category] += 1
+            elif owner_token(key, family) in upstream_absences:
+                counts["owner_absent " + family + " " + category] += 1
             else:
                 counts["missing " + family + " " + category] += 1
                 missing.append(key)
@@ -102,7 +104,7 @@ def compare(old, new):
     return dict(counts)
 
 
-def investigate(run, plan, records, missing, task_ids):
+def investigate(run, plan, records, missing, task_ids, verify_upstream=False):
     """Recheck suggested owner inputs. Saved task IDs are hints, never approvals."""
     from pathlib import Path
     import tempfile
@@ -130,7 +132,7 @@ def investigate(run, plan, records, missing, task_ids):
         if tuple(r["key"]) in gaps
     }
     if not targets and not requested:
-        return set()
+        return set(), set()
     tasks = {t["id"]: t for t in plan["tasks"]}
     require(requested <= tasks.keys(), "unknown owner input")
     failures = {}
@@ -193,11 +195,16 @@ def investigate(run, plan, records, missing, task_ids):
                         )
                     )
             path.unlink()
-    absent, insufficient = [], []
+    absent, insufficient, upstream = [], [], {}
     for key, row in targets.items():
         family = row["owner"]
         token = owner_token(key, family)
         if token in failures:
+            continue
+        if verify_upstream:
+            from .upstream import verify
+
+            upstream[token] = verify(plan, key, family, requested)
             continue
         candidates = {
             i for i, t in tasks.items() if primary(t["dataset"]).rstrip("01") == family
@@ -215,8 +222,9 @@ def investigate(run, plan, records, missing, task_ids):
                     for k, r in targets.items()
                 },
                 verified_selection_failures=failures,
+                verified_upstream_absences=upstream,
                 absent=sorted(absent),
                 insufficient=sorted(insufficient),
             ),
         )
-    return set(failures)
+    return set(failures), set(upstream)

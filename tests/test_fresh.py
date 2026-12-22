@@ -40,6 +40,7 @@ def campaign(tmp_path, failure=False, absent=False):
             rows.append(dict(example(-1, -1), event=88))
         path = tmp_path / (pd + ".root")
         f = fixture(path, rows, True)
+        f["original_lfn"] = "/store/data/" + pd + ".root"
         staged[f["lfn"]] = path
         doc = catalog(f, True)
         samples[pd] = dict(doc["samples"]["sample"], name=pd, family=pd, source=ds(pd))
@@ -98,6 +99,7 @@ def test_full_data(tmp_path):
         duplicates_removed=1,
         unresolved_owner_groups=0,
         verified_owner_selection_failures=0,
+        verified_upstream_absences=0,
         final_unique_events=1,
     )
     assert flow["final_unique"] == {
@@ -244,3 +246,74 @@ save('run.json',str(run))
     assert all(ds.startswith("/MuonEG/") for ds, urls in manifest.items() if urls)
     with pytest.raises(ValueError, match="release or path changed"):
         finish(run)
+
+
+def test_official_absence(tmp_path, monkeypatch):
+    from suu import upstream
+
+    run, p, staged = campaign(tmp_path, True, True)
+    ids = {t["sample"]: t["id"] for t in p["tasks"]}
+    monkeypatch.setattr(
+        "suu.core.copy",
+        lambda url, dst: shutil.copyfile(staged["/" + url.split("//")[-1]], dst),
+    )
+    key = mixed()
+    number, lumi = key["run"], key["luminosityBlock"]
+    official = tmp_path / "official.root"
+    fixture(official, [dict(key, event=55)], True)
+    monkeypatch.setattr(upstream, "Path", lambda path: official)
+
+    def query(q):
+        pd = "Muon0" if "/Muon0/" in q else "Muon1"
+        f = dict(
+            name="/store/data/" + pd + ".root",
+            dataset=ds(pd),
+            run_num=number,
+            is_file_valid=1,
+            size=official.stat().st_size,
+            nevents=1,
+        )
+        if q.startswith("run "):
+            return [dict(run=[dict(run_number=number)])]
+        if q.startswith("file,lumi"):
+            return [
+                dict(
+                    file=[f], lumi=[dict(number=[lumi if pd == "Muon0" else lumi + 1])]
+                )
+            ]
+        if " lumi=" in q and pd == "Muon1":
+            return []
+        return [dict(file=[f])]
+
+    monkeypatch.setattr(upstream, "das", query)
+    with pytest.raises(ValueError, match="candidate skim"):
+        finish(run, verify_upstream=True)
+    finish(run, owner_inputs=[ids["Muon0"]], verify_upstream=True)
+    audit = read(run / "control_audit.json")
+    assert audit["reconciliation"]["OS"]["verified_upstream_absences"] == 1
+    assert not audit["missing_owner_groups"]
+    assert not read(run / "selected_data_files.json")[ds("MuonEG")]
+    evidence = run / "owner_failures.json"
+    assert len(read(evidence)["verified_upstream_absences"]) == 1
+    # No saved claim may substitute for a fresh scan.
+    fixture(official, [key], True)
+    with pytest.raises(ValueError, match="owner present"):
+        finish(run, verify_upstream=True)
+    assert not (run / "selected_data_files.json").exists()
+    monkeypatch.setattr(
+        upstream, "das", lambda q: [] if q.startswith("file,lumi") else query(q)
+    )
+    with pytest.raises(ValueError, match="incomplete run"):
+        finish(run, verify_upstream=True)
+    monkeypatch.setattr(upstream, "das", lambda q: [] if " lumi=" in q else query(q))
+    with pytest.raises(ValueError, match="inconsistent lumi"):
+        finish(run, verify_upstream=True)
+    monkeypatch.setattr(upstream, "das", query)
+    monkeypatch.setattr(
+        upstream, "scan", lambda *args: (_ for _ in ()).throw(OSError("read failed"))
+    )
+    with pytest.raises(OSError, match="read failed"):
+        finish(run, verify_upstream=True)
+    save(evidence, dict(read(evidence), inventory_sha256="stale"))
+    with pytest.raises(ValueError, match="stale owner"):
+        finish(run, verify_upstream=True)

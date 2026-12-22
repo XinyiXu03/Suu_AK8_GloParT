@@ -86,7 +86,7 @@ The names below omit the NanoAOD `HLT_` prefix.
 
 Reject all other combinations. MC uses the same channel triggers without dataset ownership. MC modes are `all`, `OS`, `--` and `++`.
 
-For data, group copies by `(run, luminosityBlock, event)`. Channel, sign, owner and all five trigger decisions must agree. Among passing owner copies, choose the first by primary dataset name, input LFN and row position. Nonowners are diagnostic only. An unresolved owner blocks publication. A targeted replay can verify an owner-selection failure, which excludes the group. There is no fallback.
+For data, group copies by `(run, luminosityBlock, event)`. Channel, sign, owner and all five trigger decisions must agree. Keep the first passing designated owner copy by primary dataset name, input LFN and row position. Exclude groups with a verified owner-selection failure or verified upstream owner absence. Insufficient evidence blocks finalization. Never promote a nonowner copy.
 
 ## Local pilot
 
@@ -144,7 +144,16 @@ Use `python -m suu status --run "$RUN" --offline` for receipts alone. Inspect fa
 python -m suu finish --run "$RUN"
 ```
 
-If blocked, inspect `control_audit.json` and private `owner_failures.json` when present. Use repeated `--owner-input TASK_ID` arguments to `finish` only for evidence-backed candidate inputs. Rechecking data invalidates previous manifests and cutflow before validation. Keep the run directory private.
+If blocked, inspect `control_audit.json` and private `owner_failures.json` when present. Rechecking data invalidates previous manifests and cutflow before validation. Keep the run directory private.
+
+For fresh data runs, repeat `--owner-input` for each candidate owner skim task ID from `plan.json`. A verified selection failure requires a matching collision key and trigger decisions in a verified input. Replay must reproduce the receipt and reject the collision.
+
+```bash
+python -m suu finish --run "$RUN" --owner-input "$TASK_ID"
+python -m suu finish --run "$RUN" --owner-input "$TASK_ID" --verify-upstream
+```
+
+Only full data runs can verify upstream absence. Live DBS queries via `dasgoclient` must cover every owner stream, match the planned original file inventory and agree on run and lumi coverage. Check every candidate skim and scan each corresponding official NanoAOD file for the full collision key. File sizes, entry counts and lumi coverage must match DBS, with no matching key. Skim absence alone is insufficient. Each retry replays saved task IDs. Repeat `--verify-upstream` to recheck upstream evidence.
 
 ## Outputs and limitations
 

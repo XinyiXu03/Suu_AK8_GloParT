@@ -30,12 +30,18 @@ def main():
         metavar="TASK_ID",
         help="replay a candidate owner input during data finish (repeatable)",
     )
+    p.add_argument(
+        "--verify-upstream",
+        action="store_true",
+        help="verify remaining owner gaps against live DBS and official NanoAOD",
+    )
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--offline", action="store_true")
     args = p.parse_args()
     require(
-        not args.owner_input or (args.action == "finish" and not args.combine),
-        "--owner-input requires fresh finish",
+        not (args.owner_input or args.verify_upstream)
+        or (args.action == "finish" and not args.combine),
+        "owner verification requires fresh finish",
     )
     if args.action == "validate":
         for s in choose(
@@ -77,6 +83,7 @@ def main():
             read(args.catalog) if args.combine else None,
             args.combine,
             owner_inputs=args.owner_input,
+            verify_upstream=args.verify_upstream,
         )
     recipe = check_plan(run)
     if args.action == "submit":

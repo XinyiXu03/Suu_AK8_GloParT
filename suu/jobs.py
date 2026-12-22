@@ -11,7 +11,7 @@ import fcntl
 import time
 from pathlib import Path
 import uproot
-from .release import fingerprint
+from .release import fingerprint, compatible_data_payload
 from .core import digest, save, read, require, process, copy, inspect
 from .catalog import choose
 from .triggers import primary
@@ -236,10 +236,19 @@ def receipts(run, p):
     return done
 
 
-def check_plan(run):
+def check_plan(run, *, data_finish=False):
     p = read(run / "plan.json")
     require(
-        run.name == p["id"] and p["release"] == fingerprint(), "release or path changed"
+        run.name == p["id"]
+        and (
+            p["release"] == fingerprint()
+            or (
+                data_finish
+                and p["category"] == "data"
+                and compatible_data_payload(run, p["release"])
+            )
+        ),
+        "release or path changed",
     )
     require(digest(p["config"]) == p["config_sha256"], "configuration changed")
     require(digest(p["tasks"]) == p["task_list_sha256"], "task list changed")

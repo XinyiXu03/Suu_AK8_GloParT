@@ -5,9 +5,11 @@ import uuid
 import subprocess
 from pathlib import Path
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from .core import require, save, read, digest, inspect, rewrite, copy, source_id
 from .jobs import publish, receipts, check_plan
 from .overlap import group, investigate
+from .release import fingerprint
 
 
 def checked(report, data):
@@ -139,21 +141,22 @@ def data_cutflow(records, unique, stats):
             duplicates_removed=count("duplicate"),
             unresolved_owner_groups=count("missing"),
             verified_owner_selection_failures=count("owner_failed"),
+            verified_upstream_absences=count("owner_absent"),
             final_unique_events=final,
         )
     return dict(pre_ownership_pre_dedup=pre, reconciliation=counts, final_unique=yields)
 
 
-def finish(run, catalog=None, private=None, *, owner_inputs=()):
+def finish(run, catalog=None, private=None, *, owner_inputs=(), verify_upstream=False):
     if private:
         from .legacy import combine
 
         require(
-            catalog is not None and not owner_inputs,
+            catalog is not None and not owner_inputs and not verify_upstream,
             "legacy combination requires catalog",
         )
         return combine(run, catalog, private)
-    p = check_plan(run)
+    p = check_plan(run, data_finish=True)
     require(not p["pilot"], "pilot cannot publish")
     data = p["category"] == "data"
     if data:
@@ -175,7 +178,7 @@ def finish(run, catalog=None, private=None, *, owner_inputs=()):
     records = {t["file"]["lfn"]: done[t["id"]] for t in p["tasks"]}
     base = p["config"]["output"].rstrip("/") + "/" + p["id"]
     if not data:
-        require(not owner_inputs, "owner input requires data")
+        require(not owner_inputs and not verify_upstream, "owner input requires data")
         return merge_mc(run, records, base)
     full = p["data_scope"]["full"]
     for task in p["tasks"]:
@@ -195,13 +198,18 @@ def finish(run, catalog=None, private=None, *, owner_inputs=()):
             "foreign output",
         )
     keep, unique, missing, stats = group(records)
-    failed = investigate(run, p, records, missing, owner_inputs)
-    if failed:
-        keep, unique, missing, stats = group(records, failed)
+    failed, absent = investigate(
+        run, p, records, missing, owner_inputs, verify_upstream
+    )
+    if failed or absent:
+        keep, unique, missing, stats = group(records, failed, absent)
     flow = data_cutflow(records, unique, stats)
     summary = dict(
         campaign=p["id"],
         full=full,
+        production_release=p["release"],
+        finalizer_release=fingerprint(),
+        distinct_selected_keys=len(unique) + len(missing) + len(failed) + len(absent),
         counts=stats,
         missing_owner_groups=len(missing),
         files=len(records),
@@ -212,16 +220,26 @@ def finish(run, catalog=None, private=None, *, owner_inputs=()):
     require(not missing, "missing owner copies; inspect private owner_failures.json")
     manifest = {r["dataset"]: [] for r in records.values()}
     seen = set()
-    for key, r in sorted(records.items()):
-        if not keep[key]:
-            continue
+
+    def readback(key):
+        r = records[key]
         result = clean(run, key, r, keep[key], base)
-        rows, _, _ = inspect(result["url"], True, r["dataset"], expected=result["rows"])
-        for row in rows:
-            k = tuple(row["key"])
-            require(k not in seen and row["allowed"], "duplicate or disallowed output")
-            seen.add(k)
-        manifest[r["dataset"]].append(result["url"])
+        # Unchanged shards already passed checked(), including exact row equality.
+        if result is not r:
+            inspect(result["url"], True, r["dataset"], expected=result["rows"])
+        return result
+
+    keys = [k for k in sorted(records) if keep[k]]
+    # Overlap remote I/O only. Reconcile validated rows in deterministic order.
+    with ThreadPoolExecutor(max_workers=8 if base.startswith("root://") else 1) as pool:
+        for result in pool.map(readback, keys):
+            for row in result["rows"]:
+                k = tuple(row["key"])
+                require(
+                    k not in seen and row["allowed"], "duplicate or disallowed output"
+                )
+                seen.add(k)
+            manifest[result["dataset"]].append(result["url"])
     require(seen == unique.keys(), "incomplete final readback")
     if full:
         save(run / "data_cutflow.json", flow)
